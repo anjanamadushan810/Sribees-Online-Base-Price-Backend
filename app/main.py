@@ -11,6 +11,7 @@ from app.api import (
     auth,
     barcodes,
     catalog,
+    damaged,
     dashboard,
     drafts,
     finance_internal,
@@ -100,6 +101,7 @@ def create_app() -> FastAPI:
     app.include_router(stock_products.router)
     app.include_router(labels.router)
     app.include_router(held.router)
+    app.include_router(damaged.router)
     app.include_router(barcodes.router)
     app.include_router(drafts.router)
     app.include_router(price_reviews.router)

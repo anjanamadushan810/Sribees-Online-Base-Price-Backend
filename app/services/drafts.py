@@ -16,10 +16,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
+    DamagePhoto,
     Label,
     OnlineProduct,
     OnlineVariant,
@@ -35,6 +36,7 @@ from app.services.actors import Actor
 from app.services.errors import Conflict, NotFound, SupplyError
 
 MAX_LINES = 500
+MAX_DAMAGE_PHOTOS = 5  # per damaged product
 MAX_EXPIRY_YEARS = 10
 
 
@@ -123,6 +125,11 @@ async def view(db: AsyncSession, draft: ReceiptDraft, order: SupplyOrder) -> dic
     by_line: dict[uuid.UUID | None, list[str]] = {}
     for h in held:
         by_line.setdefault(h.draft_line_id, []).append(h.number)
+    photos: dict[uuid.UUID | None, list[uuid.UUID]] = {}
+    for pid, lid in (await db.execute(select(DamagePhoto.photo_id, DamagePhoto.draft_line_id)
+                                      .where(DamagePhoto.draft_id == draft.draft_id)
+                                      .order_by(DamagePhoto.uploaded_at))).all():
+        photos.setdefault(lid, []).append(pid)
     names = {ol.line_id: f"{ol.heading} {ol.label or ''}".strip() for ol in order.lines}
     extra_names = {}
     extra_ids = {ln.online_variant_id for ln in lines if ln.order_line_id is None}
@@ -151,8 +158,10 @@ async def view(db: AsyncSession, draft: ReceiptDraft, order: SupplyOrder) -> dic
             "mrp": None if ln.mrp is None else f"{ln.mrp:.2f}",
             "unit_price": None if ln.unit_price is None else f"{ln.unit_price:.2f}",
             "labels": by_line.get(ln.draft_line_id, []), "hold": ln.hold,
+            "damaged": ln.damaged, "photos": photos.get(ln.draft_line_id, []),
         } for ln in lines],
         "loose_labels": by_line.get(None, []),
+        "loose_photos": photos.get(None, []),
     }
 
 
@@ -190,6 +199,32 @@ async def release(db: AsyncSession, draft: ReceiptDraft, raw: str) -> None:
     await db.flush()
 
 
+# ---------------------------------------------------------------- damage photos
+async def add_photo(db: AsyncSession, actor: Actor, draft: ReceiptDraft, *, content_type: str,
+                    data: bytes) -> uuid.UUID:
+    """A photo of damaged goods, kept on the delivery until its product is saved."""
+    loose = await db.scalar(select(func.count()).select_from(DamagePhoto).where(
+        DamagePhoto.draft_id == draft.draft_id, DamagePhoto.draft_line_id.is_(None))) or 0
+    if loose >= MAX_DAMAGE_PHOTOS * 4:
+        raise SupplyError("too many photos waiting: save the damaged product first")
+    row = DamagePhoto(photo_id=uuid.uuid4(), draft_id=draft.draft_id, content_type=content_type,
+                      data=data, uploaded_by=actor.user_id)
+    db.add(row)
+    draft.updated_at = datetime.now(UTC)
+    await db.flush()
+    return row.photo_id
+
+
+async def remove_photo(db: AsyncSession, draft: ReceiptDraft, photo_id: uuid.UUID) -> None:
+    row = await db.get(DamagePhoto, photo_id)
+    if row is None or row.draft_id != draft.draft_id:
+        raise NotFound("photo not on this delivery")
+    if row.draft_line_id is not None:
+        raise Conflict("that photo is on a saved product: remove that product first")
+    await db.delete(row)
+    await db.flush()
+
+
 # ---------------------------------------------------------------- products
 @dataclass(frozen=True)
 class DraftLineIn:
@@ -207,6 +242,9 @@ class DraftLineIn:
     selling_price: Decimal | None = None
     barcode: str | None = None
     hold: bool = False  # kept aside without QR labels (owner 2026-11-27)
+    # arrived damaged (owner 2026-11-29): no QR labels, at least one photo uploaded first
+    damaged: bool = False
+    photo_ids: tuple[uuid.UUID, ...] = ()
 
 
 async def _resolve(db: AsyncSession, order: SupplyOrder,
@@ -245,14 +283,36 @@ async def add_line(db: AsyncSession, actor: Actor, draft: ReceiptDraft, order: S
         raise SupplyError(f"{name}: units must be above zero")
     # owner 2026-11-27: a supplier may send more than was ordered; it is taken (the app
     # asks staff to confirm), and the bill total shows it to the accountant
-    check_expiry(body.expiry_date, colombo_today(), body.mfg_date, name)
+    if not (body.damaged and body.expiry_date is None):
+        check_expiry(body.expiry_date, colombo_today(), body.mfg_date, name)
     if body.mrp is not None and body.mrp < 0:
         raise SupplyError(f"{name}: the MRP cannot be below zero")
     numbers = [labels.parse_number(n) for n in body.labels]
     if len(set(numbers)) != len(numbers):
         raise SupplyError(f"{name}: a QR label was scanned twice")
     pieces = body.units + body.free_units
-    if body.hold:  # owner 2026-11-27: checked and kept aside; QR labels go on later
+    photos: list[DamagePhoto] = []
+    if body.damaged:  # owner 2026-11-29: set aside, photographed, decided later
+        if body.hold:
+            raise SupplyError(f"{name}: a damaged part is not also held")
+        if body.weight_kg is not None:
+            raise SupplyError(f"{name}: weighed goods cannot be set aside as damaged yet")
+        if numbers:
+            raise SupplyError(f"{name}: damaged goods take no QR labels")
+        ids = list(dict.fromkeys(body.photo_ids))
+        if not ids:
+            raise SupplyError(f"{name}: take a photo of the damaged goods first")
+        if len(ids) > MAX_DAMAGE_PHOTOS:
+            raise SupplyError(f"{name}: at most {MAX_DAMAGE_PHOTOS} photos")
+        photos = list(await db.scalars(select(DamagePhoto).where(
+            DamagePhoto.photo_id.in_(ids), DamagePhoto.draft_id == draft.draft_id,
+            DamagePhoto.draft_line_id.is_(None)).with_for_update()))
+        if len(photos) != len(ids):
+            raise SupplyError(f"{name}: a photo is missing or already on another product; "
+                              "take it again")
+    elif body.photo_ids:
+        raise SupplyError(f"{name}: photos are only for damaged goods")
+    elif body.hold:  # owner 2026-11-27: checked and kept aside; QR labels go on later
         if body.weight_kg is not None:
             raise SupplyError(f"{name}: weighed goods cannot be held without labels yet")
         if numbers:
@@ -271,9 +331,12 @@ async def add_line(db: AsyncSession, actor: Actor, draft: ReceiptDraft, order: S
         units=body.units, free_units=body.free_units, weight_kg=body.weight_kg,
         expiry_date=body.expiry_date, mfg_date=body.mfg_date, mrp=body.mrp,
         unit_price=body.unit_price, listed_price=body.listed_price,
-        selling_price=body.selling_price, hold=body.hold, created_by=actor.user_id)
+        selling_price=body.selling_price, hold=body.hold, damaged=body.damaged,
+        created_by=actor.user_id)
     db.add(line)
     await db.flush()
+    for ph in photos:
+        ph.draft_line_id = line.draft_line_id
     for n in numbers:
         held = await db.get(ReceiptDraftLabel, n)
         held.draft_line_id = line.draft_line_id
@@ -313,7 +376,8 @@ async def finish(db: AsyncSession, actor: Actor, draft: ReceiptDraft, *, receive
     for h in held:
         of_line.setdefault(h.draft_line_id, []).append(h.number)
     for ln in lines:
-        check_expiry(ln.expiry_date, received_date, ln.mfg_date)
+        if not (ln.damaged and ln.expiry_date is None):
+            check_expiry(ln.expiry_date, received_date, ln.mfg_date)
     receipt = await receiving.receive(
         db, actor, draft.order_id, received_date=received_date, invoice_no=invoice_no,
         invoice_total=invoice_total, notes=notes, transport_charge=transport_charge,
@@ -323,9 +387,17 @@ async def finish(db: AsyncSession, actor: Actor, draft: ReceiptDraft, *, receive
             units=ln.units, free_units=ln.free_units, weight_kg=ln.weight_kg,
             expiry_date=ln.expiry_date, mfg_date=ln.mfg_date, mrp=ln.mrp,
             unit_price=ln.unit_price, listed_price=ln.listed_price,
-            selling_price=ln.selling_price, hold=ln.hold,
+            selling_price=ln.selling_price, hold=ln.hold, damaged=ln.damaged,
             labels=tuple(sorted(of_line.get(ln.draft_line_id, []))))
             for ln in lines])
+    # receipt line n is draft line n (receive keeps the order): the photos follow their goods
+    for ln, row in zip(lines, receipt.lines, strict=True):
+        if ln.damaged:
+            await db.execute(update(DamagePhoto).where(
+                DamagePhoto.draft_line_id == ln.draft_line_id).values(
+                receipt_line_id=row.receipt_line_id))
+    await db.execute(delete(DamagePhoto).where(DamagePhoto.draft_id == draft.draft_id,
+                                               DamagePhoto.draft_line_id.is_(None)))
     await db.execute(delete(ReceiptDraftLabel).where(ReceiptDraftLabel.draft_id == draft.draft_id))
     draft.status, draft.receipt_id = "finished", receipt.receipt_id
     draft.closed_by, draft.closed_at = actor.user_id, datetime.now(UTC)
@@ -341,6 +413,7 @@ async def discard(db: AsyncSession, actor: Actor, draft: ReceiptDraft) -> None:
     n = await db.scalar(select(func.count()).select_from(ReceiptDraftLine).where(
         ReceiptDraftLine.draft_id == draft.draft_id)) or 0
     await db.execute(delete(ReceiptDraftLabel).where(ReceiptDraftLabel.draft_id == draft.draft_id))
+    await db.execute(delete(DamagePhoto).where(DamagePhoto.draft_id == draft.draft_id))
     draft.status = "discarded"
     draft.closed_by, draft.closed_at = actor.user_id, datetime.now(UTC)
     await db.flush()

@@ -4,7 +4,7 @@ import uuid
 from datetime import date
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +35,7 @@ class LineIn(BaseModel):
     units: int = Field(gt=0, le=1_000_000)
     free_units: int = Field(default=0, ge=0, le=1_000_000)
     weight_kg: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=3)
-    expiry_date: date
+    expiry_date: date | None = None  # required, except on a damaged part (checked in drafts)
     mfg_date: date | None = None
     mrp: PriceIn | None = None
     unit_price: PriceIn | None = None
@@ -43,6 +43,8 @@ class LineIn(BaseModel):
     selling_price: PriceIn | None = None
     labels: list[str] = Field(default=[], max_length=5000)
     hold: bool = False  # kept aside without QR labels (owner 2026-11-27)
+    damaged: bool = False  # arrived damaged: no labels, photos first (owner 2026-11-29)
+    photo_ids: list[uuid.UUID] = Field(default=[], max_length=5)
 
 
 class FinishIn(BaseModel):
@@ -94,6 +96,7 @@ async def add_line(draft_id: uuid.UUID, body: LineIn, request: Request,
     d, order = await _draft(db, p, draft_id)
     data = body.model_dump()
     data["labels"] = tuple(data["labels"])
+    data["photo_ids"] = tuple(data["photo_ids"])
     await drafts.add_line(db, _actor(p, request), d, order, drafts.DraftLineIn(**data))
     return await drafts.view(db, d, order)
 
@@ -121,4 +124,33 @@ async def discard(draft_id: uuid.UUID, request: Request, p: Principal = Depends(
                   db: AsyncSession = Depends(get_db)):
     d, _ = await _draft(db, p, draft_id)
     await drafts.discard(db, _actor(p, request), d)
+    return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- damage photos (2026-11-29)
+@router.put("/receipt-drafts/{draft_id}/damage-photos", status_code=201)
+async def add_damage_photo(draft_id: uuid.UUID, request: Request, p: Principal = Depends(GRN),
+                           db: AsyncSession = Depends(get_db)):
+    """A photo of damaged goods: the raw image as the request body (JPEG, PNG or WebP, up to
+    3 MB). Saved on the delivery; the damaged product names it when it is saved."""
+    from app.api.stock_products import _MAGIC, PHOTO_MAX, PHOTO_TYPES  # noqa: PLC0415
+
+    d, _ = await _draft(db, p, draft_id)
+    kind = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if kind not in PHOTO_TYPES:
+        raise HTTPException(status_code=415, detail="send a JPEG, PNG or WebP photo")
+    data = await request.body()
+    if not data or len(data) > PHOTO_MAX:
+        raise HTTPException(status_code=413, detail="the photo must be under 3 MB")
+    if not data.startswith(_MAGIC[kind]):
+        raise HTTPException(status_code=415, detail="that file is not the picture it claims")
+    return {"photo_id": await drafts.add_photo(db, _actor(p, request), d, content_type=kind,
+                                               data=data)}
+
+
+@router.delete("/receipt-drafts/{draft_id}/damage-photos/{photo_id}", status_code=204)
+async def remove_damage_photo(draft_id: uuid.UUID, photo_id: uuid.UUID,
+                              p: Principal = Depends(GRN), db: AsyncSession = Depends(get_db)):
+    d, _ = await _draft(db, p, draft_id)
+    await drafts.remove_photo(db, d, photo_id)
     return Response(status_code=204)

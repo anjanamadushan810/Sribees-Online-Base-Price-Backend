@@ -770,6 +770,7 @@ class ReceiptLine(Base):
     listed_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     selling_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     hold: Mapped[bool] = mapped_column(Boolean, default=False)  # 0029: kept aside without QR
+    damaged: Mapped[bool] = mapped_column(Boolean, default=False)  # 0031: set aside, no QR
 
 
 class StockRelease(Base):
@@ -970,13 +971,14 @@ class ReceiptDraftLine(Base):
     units: Mapped[int] = mapped_column(Integer)
     free_units: Mapped[int] = mapped_column(Integer, default=0)
     weight_kg: Mapped[Decimal | None] = mapped_column(Numeric(14, 3))
-    expiry_date: Mapped[date] = mapped_column(Date)
+    expiry_date: Mapped[date | None] = mapped_column(Date)  # 0031: optional when damaged
     mfg_date: Mapped[date | None] = mapped_column(Date)
     mrp: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     unit_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
     listed_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     selling_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     hold: Mapped[bool] = mapped_column(Boolean, default=False)  # 0029: kept aside without QR
+    damaged: Mapped[bool] = mapped_column(Boolean, default=False)  # 0031: set aside, no QR
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.user_id"))
     created_at: Mapped[datetime] = _created()
@@ -1266,3 +1268,55 @@ class PartnerStatementConfirm(Base):
     confirmed_at: Mapped[datetime] = _created()
     confirmed_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("supplier_users.supplier_user_id"))
+
+
+# ======================================================================= damaged goods (0031)
+class DamagePhoto(Base):
+    """A photo of damaged goods taken at receiving (on the draft line, then the receipt line)."""
+
+    __tablename__ = "damage_photos"
+
+    photo_id: Mapped[uuid.UUID] = _uuid_pk()
+    draft_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("receipt_drafts.draft_id"))
+    draft_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("receipt_draft_lines.draft_line_id", ondelete="CASCADE"))
+    receipt_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("receipt_lines.receipt_line_id"))
+    content_type: Mapped[str] = mapped_column(String(20))
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    uploaded_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.user_id"))
+    uploaded_at: Mapped[datetime] = _created()
+
+
+class DamagedGoods(Base):
+    """Damaged units of one receipt line, waiting for (or carrying) the owner's decision."""
+
+    __tablename__ = "damaged_goods"
+
+    receipt_line_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("receipt_lines.receipt_line_id"), primary_key=True)
+    batch_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("stock_batches.batch_id"))
+    branch_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("branches.branch_id"))
+    supplier_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("suppliers.supplier_id"))
+    units: Mapped[int] = mapped_column(Integer)
+    decision: Mapped[str | None] = mapped_column(String(10))
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.user_id"))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    note: Mapped[str | None] = mapped_column(String(500))
+    adjustment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("stock_adjustments.adjustment_id"))
+    replacement_batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("stock_batches.batch_id"))
+    replaced_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.user_id"))
+    replaced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    send_status: Mapped[str] = mapped_column(String(10), default="off")
+    send_reason: Mapped[str | None] = mapped_column(String(300))
+    send_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = _created()

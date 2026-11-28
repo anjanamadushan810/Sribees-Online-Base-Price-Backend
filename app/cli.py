@@ -54,6 +54,7 @@ async def worker(once: bool) -> None:
 
     from app.core.config import get_settings
     from app.services import (
+        damaged,
         finance_link,
         held,
         online_catalog,
@@ -124,6 +125,12 @@ async def worker(once: bool) -> None:
                             log.info("held releases: %s", counts)
                     except Exception:  # noqa: BLE001 -- logged, retried next round
                         log.exception("held releases round failed")
+                    try:  # new goods for damaged ones (owner 2026-11-29)
+                        counts = await damaged.run_once(sessionmaker, client)
+                        if counts:
+                            log.info("damaged replacements: %s", counts)
+                    except Exception:  # noqa: BLE001 -- logged, retried next round
+                        log.exception("damaged replacements round failed")
                 try:  # yesterday's handed partner bags -> the day's order (plan P4)
                     counts = await partner_books.run_once(sessionmaker)
                     if counts:

@@ -15,7 +15,7 @@ from the `receipt.posted` event.
 import uuid
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -262,15 +262,19 @@ async def preview(db: AsyncSession, actor: Actor, order_id: uuid.UUID, *,
         rows.append({"order_line_id": ol.line_id, "name": f"{ol.heading} {ol.label}".strip(),
                      "units": ln.units, "unit_price": price,
                      "value": stock.money(Decimal(ln.units) * price), "weight_grams": grams,
-                     "transport": None, "delivered_unit_price": None})
+                     "transport": None, "delivered_unit_price": None,
+                     "_pieces": ln.units + ln.free_units})
     missing = [r["name"] for r in rows if charge > 0 and not r["weight_grams"]]
     if rows and not missing:
         shares = transport.split_by_weight(
             charge, [transport.WeighedLine(r["name"], r["weight_grams"]) for r in rows])
         for row, share in zip(rows, shares, strict=True):
             row["transport"] = share
-            row["delivered_unit_price"] = transport.delivered_unit_price(
-                row["unit_price"], share, row["units"])
+            # the same final base price receiving writes: over paid + free units
+            row["delivered_unit_price"] = ((row["value"] + share) / row["_pieces"]).quantize(
+                CENT, ROUND_HALF_UP)
+    for row in rows:
+        row.pop("_pieces")
     goods = sum((r["value"] for r in rows), ZERO)
     cap = stock.money(goods * get_settings().delivery_charge_max_pct / 100)
     return {"transport_charge": charge, "goods_total": goods, "total": goods + charge,
@@ -454,9 +458,14 @@ async def receive(
         db.add(row)
         got[ol.line_id] = got.get(ol.line_id, 0) + ln.units
         received.append((row, batch))
+        # owner 2026-11-30: free units lower the unit cost -- base price = what was paid for
+        # the line (after any bill discount) over EVERY unit that came, paid + free; the final
+        # one adds the line's transport share the same way
+        pieces = ln.units + ln.free_units
         await _base_price(db, order, ol, c.item, c.price,
-                          transport.delivered_unit_price(c.price, landed, ln.units),
-                          ln.mrp or ol.mrp)
+                          final=((c.value + landed) / pieces).quantize(CENT, ROUND_HALF_UP),
+                          before=(c.value / pieces).quantize(CENT, ROUND_HALF_UP),
+                          mrp=ln.mrp or ol.mrp)
         if ln.labels:
             to_label.append((batch, ln.labels))
         total += c.value + landed
@@ -607,16 +616,19 @@ async def _check_line(db: AsyncSession, order: SupplyOrder, order_lines: dict, g
 
 
 async def _base_price(db: AsyncSession, order: SupplyOrder, ol: SupplyOrderLine,
-                      variant_id: uuid.UUID, bill_price: Decimal, delivered: Decimal,
-                      mrp: Decimal | None) -> None:
-    """Base price = what a unit cost us delivered to the store: the bill price plus its
-    share of the transport (owner 2026-11-26). The bill price is kept beside it."""
+                      variant_id: uuid.UUID, bill_price: Decimal, *, final: Decimal,
+                      before: Decimal, mrp: Decimal | None) -> None:
+    """Base price = what a unit cost us delivered to the store (owner 2026-11-26/30):
+    unit_price is the FINAL one (with its transport share), pre_transport_price the normal one
+    (without); both over paid + free units. The same when there is no transport. The bill price
+    (per paid unit, after any bill discount) is kept beside them."""
     variant = await db.get(OnlineVariant, variant_id)
     if variant is None:
         return
     db.add(BasePrice(online_product_id=variant.online_product_id, online_variant_id=variant_id,
                      supplier_id=order.supplier_id, order_id=order.order_id,
-                     line_id=ol.line_id, unit_price=delivered, bill_price=bill_price, mrp=mrp))
+                     line_id=ol.line_id, unit_price=final, pre_transport_price=before,
+                     bill_price=bill_price, mrp=mrp))
 
 
 def _emit_receipt(db, order, receipt, received, journal, *, ordered: int, outstanding: int,

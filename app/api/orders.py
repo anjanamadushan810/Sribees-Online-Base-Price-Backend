@@ -113,7 +113,8 @@ class BasePriceOut(ORM):
     online_variant_id: uuid.UUID | None
     supplier_id: uuid.UUID
     order_id: uuid.UUID
-    unit_price: Money  # delivered to our store
+    unit_price: Money  # FINAL: delivered to our store (with transport)
+    pre_transport_price: Money | None = None  # normal, before transport (0033)
     bill_price: Money | None = None  # as billed; empty on prices from before 2026-11-26
     mrp: Money | None
     recorded_at: datetime

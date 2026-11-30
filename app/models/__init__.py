@@ -406,7 +406,9 @@ class BasePrice(Base):
     supplier_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     order_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     line_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
-    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))  # delivered to our store
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))  # FINAL: delivered to our store
+    # the normal base price, before transport, over paid + free units (0033); empty on older rows
+    pre_transport_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     bill_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))  # as billed (0022)
     mrp: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     recorded_at: Mapped[datetime] = _created()

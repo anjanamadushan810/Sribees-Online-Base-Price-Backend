@@ -531,3 +531,39 @@ async def test_without_the_switch_prices_stay_as_entered(client, owner, branch):
     got = r.json()
     assert [x["unit_price"] for x in got["lines"]] == ["200.00", "400.00"]
     assert (got["bill_discount"], got["total"]) == ("0.00", "44000.00")
+
+
+async def test_free_units_lower_the_base_price_before_and_after_transport(client, owner, branch):
+    """Owner 2026-11-30: 10 packs at Rs 100 = Rs 1,000 and 2 free -> 12 packs; 4% bill
+    discount; Rs 10 a kg transport. Normal base price = 960 / 12 = 80.00; final = (960 +
+    its transport) / 12. With no transport the two are the same."""
+    from app.core.db import get_sessionmaker
+    from app.models import BasePrice
+
+    supplier = await fresh_supplier(client, owner)
+    biscuit = await new_product(client, owner, name="Free biscuit")
+    soap = await new_product(client, owner, name="Plain soap")
+    oid, (b_line, s_line) = await approved_order(owner, supplier, branch,
+                                                 [(biscuit, 10, "100.00"), (soap, 30, "100.00")])
+    await _weigh(biscuit, 500)  # 12 x 0.5 kg = 6 kg
+    await _weigh(soap, 1000)    # 30 x 1 kg = 30 kg -> Rs 360 over 36 kg = Rs 10 a kg
+    r = await receive(client, owner, oid, [
+        {"order_line_id": b_line, "units": 10, "free_units": 2},
+        {"order_line_id": s_line, "units": 30}],
+        invoice_total="3840.00", bill_discount=True, transport_charge="360")
+    assert r.status_code == 201, r.text
+    async with get_sessionmaker()() as s:
+        rows = await s.scalars(select(BasePrice).where(BasePrice.order_id == uuid.UUID(oid)))
+        got = {p.online_variant_id: (str(p.pre_transport_price), str(p.unit_price),
+                                     str(p.bill_price)) for p in rows}
+    assert got[uuid.UUID(biscuit["product_id"])] == ("80.00", "85.00", "96.00")
+    assert got[uuid.UUID(soap["product_id"])] == ("96.00", "106.00", "96.00")
+
+    other = await fresh_supplier(client, owner)
+    oid2, (line2,) = await approved_order(owner, other, branch, [(biscuit, 10, "100.00")])
+    r = await receive(client, owner, oid2, [{"order_line_id": line2, "units": 10, "free_units": 2}],
+                      transport_charge="0")
+    assert r.status_code == 201, r.text
+    async with get_sessionmaker()() as s:
+        p = await s.scalar(select(BasePrice).where(BasePrice.order_id == uuid.UUID(oid2)))
+    assert (p.pre_transport_price, p.unit_price) == (Decimal("83.33"), Decimal("83.33"))

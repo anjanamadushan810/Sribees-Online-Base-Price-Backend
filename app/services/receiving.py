@@ -205,6 +205,36 @@ def _transport(actor: Actor, charge: Decimal, checked: list[_Checked]) -> list[D
     return shares
 
 
+CENT = Decimal("0.01")
+
+
+def spread_discount(checked: list[_Checked],
+                    invoice_total: Decimal | None) -> tuple[list[_Checked], Decimal]:
+    """A bill with a discount (owner 2026-11-30): staff enter each item at the bill's printed
+    price and the invoice total at what was really paid, and mark the bill as discounted. The
+    discount is spread over every paid line at one rate (net / gross), so each base price is
+    what the item really cost; the lines then add up to the invoice total to the cent (the few
+    cents of rounding go on the largest line) and Finance can match the invoice. Free units
+    stay free; transport is not part of the invoice total and is added afterwards."""
+    if invoice_total is None:
+        raise SupplyError("a discounted bill needs its invoice total: what was really paid "
+                          "for the goods, without transport")
+    gross = sum((c.value for c in checked), ZERO)
+    net = stock.money(invoice_total)
+    if not ZERO < net < gross:
+        raise SupplyError(f"the items come to Rs {gross:,.2f} at the bill's prices; an invoice "
+                          f"total of Rs {net:,.2f} is not a discount on that. Check the total, or "
+                          "switch off 'the bill has a discount'")
+    rate = net / gross
+    out = [replace(c, price=(c.price * rate).quantize(CENT), value=stock.money(c.value * rate))
+           for c in checked]
+    left = net - sum((c.value for c in out), ZERO)
+    if left:
+        big = max(range(len(out)), key=lambda i: out[i].value)
+        out[big] = replace(out[big], value=out[big].value + left)
+    return out, gross - net
+
+
 async def preview(db: AsyncSession, actor: Actor, order_id: uuid.UUID, *,
                   lines: list[ReceiptLineIn], transport_charge: Decimal | None,
                   scope: set[uuid.UUID] | None = None) -> dict:
@@ -324,6 +354,7 @@ async def receive(
     split_lines: bool = False,
     draft_id: uuid.UUID | None = None,
     pass_through: bool = False,
+    bill_discount: bool = False,
 ) -> Receipt:
     """split_lines (a staff-app draft, plan 2026-11-27): one order line may come on several
     receipt lines (one box with two expiry dates = two batches); their units together stay
@@ -388,13 +419,17 @@ async def receive(
         checked.append(await _check_line(db, order, order_lines, running, ln, n, received_date,
                                          labels_required, pass_through=pass_through))
         running[ln.order_line_id] = running.get(ln.order_line_id, 0) + ln.units
+    discount = ZERO
+    if bill_discount:
+        checked, discount = spread_discount(checked, invoice_total)
     shares = _transport(actor, charge, checked)
 
     receipt = Receipt(
         receipt_no=await settings.next_doc_no(db, "RCV"),
         order_id=order.order_id, supplier_id=order.supplier_id, branch_id=order.branch_id,
         received_date=received_date, invoice_no=invoice_no, invoice_total=invoice_total,
-        notes=notes, total=ZERO, transport_charge=charge, received_by=actor.user_id)
+        notes=notes, total=ZERO, transport_charge=charge, received_by=actor.user_id,
+        bill_discount=discount)
     db.add(receipt)
     await db.flush()
 
@@ -474,7 +509,7 @@ async def receive(
                        entity_id=receipt.receipt_id,
                        after={"receipt_no": receipt.receipt_no, "order_no": order.order_no,
                               "total": str(total), "transport_charge": str(charge),
-                              "outstanding_units": left},
+                              "bill_discount": str(discount), "outstanding_units": left},
                        ip_address=actor.ip_address)
     await db.refresh(receipt, ["lines"])
     return receipt
@@ -598,6 +633,7 @@ def _emit_receipt(db, order, receipt, received, journal, *, ordered: int, outsta
         "invoice_total": str(receipt.invoice_total) if receipt.invoice_total is not None
         else None,
         "total": str(receipt.total),
+        "bill_discount": str(receipt.bill_discount or ZERO),
         "journal_event_id": str(journal.journal_id) if journal else None,
         "ordered_units": ordered, "outstanding_units": outstanding,
         "order_status": order.status,

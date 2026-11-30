@@ -361,7 +361,7 @@ async def remove_line(db: AsyncSession, draft: ReceiptDraft, line_id: uuid.UUID)
 async def finish(db: AsyncSession, actor: Actor, draft: ReceiptDraft, *, received_date: date,
                  invoice_no: str | None, invoice_total: Decimal | None, notes: str | None,
                  transport_charge: Decimal | None,
-                 scope: set[uuid.UUID] | None) -> Receipt:
+                 scope: set[uuid.UUID] | None, bill_discount: bool = False) -> Receipt:
     lines = list(await db.scalars(select(ReceiptDraftLine).where(
         ReceiptDraftLine.draft_id == draft.draft_id).order_by(ReceiptDraftLine.created_at)))
     if not lines:
@@ -381,7 +381,7 @@ async def finish(db: AsyncSession, actor: Actor, draft: ReceiptDraft, *, receive
     receipt = await receiving.receive(
         db, actor, draft.order_id, received_date=received_date, invoice_no=invoice_no,
         invoice_total=invoice_total, notes=notes, transport_charge=transport_charge,
-        scope=scope, split_lines=True, draft_id=draft.draft_id,
+        scope=scope, split_lines=True, draft_id=draft.draft_id, bill_discount=bill_discount,
         lines=[receiving.ReceiptLineIn(
             order_line_id=ln.order_line_id, online_variant_id=ln.online_variant_id,
             units=ln.units, free_units=ln.free_units, weight_kg=ln.weight_kg,

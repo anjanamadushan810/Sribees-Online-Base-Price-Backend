@@ -476,3 +476,58 @@ async def test_more_than_ordered_is_taken(client, owner, branch):
     assert order["status"] == "received"
     posted = (await _events(oid, "receipt.posted"))[0]
     assert (posted["ordered_units"], posted["outstanding_units"]) == (12, 0)
+
+
+async def test_a_bill_with_a_discount_is_spread_over_its_lines(client, owner, branch):
+    """Owner 2026-11-30: staff enter the bill's printed prices and the invoice total really
+    paid, and mark the bill as discounted; every line comes down at the same rate."""
+    from app.core.db import get_sessionmaker
+    from app.models import BasePrice
+
+    oid, a, b, lines = await _example(client, owner, branch)  # 100 x 200 + 60 x 400 = 44,000
+    # no invoice total, or one that is not below the printed prices: nothing to spread
+    r = await receive(client, owner, oid, lines, bill_discount=True)
+    assert r.status_code == 422 and "invoice total" in r.json()["detail"]
+    r = await receive(client, owner, oid, lines, invoice_total="44000.00", bill_discount=True)
+    assert r.status_code == 422 and "not a discount" in r.json()["detail"]
+
+    # 5% off, and transport on top (not part of the invoice total)
+    r = await receive(client, owner, oid, lines, transport_charge="4000", invoice_no="D-1",
+                      invoice_total="41800.00", bill_discount=True)
+    assert r.status_code == 201, r.text
+    got = r.json()
+    assert [(x["unit_price"], x["line_value"]) for x in got["lines"]] == [
+        ("190.00", "19000.00"), ("380.00", "22800.00")]
+    assert (got["bill_discount"], got["total"]) == ("2200.00", "45800.00")
+    async with get_sessionmaker()() as s:
+        prices = {p.online_variant_id: (p.unit_price, p.bill_price) for p in await s.scalars(
+            select(BasePrice).where(BasePrice.order_id == uuid.UUID(oid)))}
+    assert prices[uuid.UUID(a["product_id"])] == (Decimal("200.00"), Decimal("190.00"))
+    assert prices[uuid.UUID(b["product_id"])] == (Decimal("430.00"), Decimal("380.00"))
+    posted = (await _events(oid, "receipt.posted"))[0]
+    assert posted["bill_discount"] == "2200.00"
+
+
+async def test_a_discount_adds_up_to_the_invoice_to_the_cent(client, owner, branch):
+    supplier = await fresh_supplier(client, owner)
+    prods = [await new_product(client, owner, name=f"Biscuit {n}") for n in range(3)]
+    oid, ls = await approved_order(owner, supplier, branch,
+                                   [(prods[0], 7, "33.33"), (prods[1], 13, "121.00"),
+                                    (prods[2], 45, "400.50")])
+    r = await receive(client, owner, oid, [{"order_line_id": x, "units": u}
+                                           for x, u in zip(ls, (7, 13, 45), strict=True)],
+                      invoice_total="18999.99", bill_discount=True)
+    assert r.status_code == 201, r.text
+    got = r.json()
+    # 233.31 + 1573.00 + 18022.50 = 19828.81 printed; the lines still add up to the bill
+    assert sum(Decimal(x["line_value"]) for x in got["lines"]) == Decimal("18999.99")
+    assert (got["total"], got["bill_discount"]) == ("18999.99", "828.82")
+
+
+async def test_without_the_switch_prices_stay_as_entered(client, owner, branch):
+    oid, _, _, lines = await _example(client, owner, branch)
+    r = await receive(client, owner, oid, lines, invoice_total="41800.00")
+    assert r.status_code == 201, r.text
+    got = r.json()
+    assert [x["unit_price"] for x in got["lines"]] == ["200.00", "400.00"]
+    assert (got["bill_discount"], got["total"]) == ("0.00", "44000.00")

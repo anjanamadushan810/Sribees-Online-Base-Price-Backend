@@ -88,6 +88,25 @@ async def test_saved_product_by_product_then_finished(client, owner, branch):
     assert r.status_code == 409
 
 
+async def test_a_discounted_bill_finished_from_the_staff_app(client, owner, branch):
+    """Owner 2026-11-30: printed prices on the lines, the paid total + the switch at finish."""
+    oid, (l1, l2), _ = await _order(client, owner, branch,
+                                    [("Cracker DR", 4, "400.50"), ("Handy DR", 2, "216.00")])
+    qr = await _labels(client, owner, 6)
+    d = await _draft(client, owner, oid)
+    assert (await _line(client, owner, d["draft_id"], order_line_id=l1, units=4,
+                        labels=qr[:4])).status_code == 201
+    assert (await _line(client, owner, d["draft_id"], order_line_id=l2, units=2,
+                        labels=qr[4:])).status_code == 201
+    # 1602.00 + 432.00 = 2034.00 printed, 1952.64 paid (4% off)
+    r = await _finish(client, owner, d["draft_id"], invoice_no="M-1", invoice_total="1952.64",
+                      bill_discount=True)
+    assert r.status_code == 201, r.text
+    rec = r.json()
+    assert [ln["unit_price"] for ln in rec["lines"]] == ["384.48", "207.36"]
+    assert (rec["total"], rec["bill_discount"]) == ("1952.64", "81.36")
+
+
 async def test_exactly_one_qr_per_unit(client, owner, branch):
     oid, (l1,), _ = await _order(client, owner, branch, [("Biscuit DR", 48, "40.00")])
     qr = await _labels(client, owner, 49)

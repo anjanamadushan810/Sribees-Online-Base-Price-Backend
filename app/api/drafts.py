@@ -53,6 +53,9 @@ class FinishIn(BaseModel):
     invoice_total: PriceIn | None = None
     notes: str | None = Field(default=None, max_length=2000)
     transport_charge: PriceIn | None = None
+    # owner 2026-11-30: the items carry the bill's printed prices and invoice_total is what was
+    # really paid; the difference is spread over the lines (receiving.spread_discount)
+    bill_discount: bool = False
 
 
 async def _draft(db, p, draft_id, lock=True):

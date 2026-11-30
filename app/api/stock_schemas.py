@@ -212,6 +212,8 @@ class ReceiptIn(BaseModel):
     lines: list[ReceiptLineIn] = Field(min_length=1, max_length=500)
     # the delivery's transport charge, from the bill; the supplier's figure when left out
     transport_charge: PriceIn | None = None
+    # owner 2026-11-30: lines at the bill's printed prices, invoice_total = what was paid
+    bill_discount: bool = False
 
 
 class ReceiptLineOut(ORM):
@@ -245,6 +247,7 @@ class ReceiptOut(ORM):
     notes: str | None
     total: Money
     transport_charge: Money = 0
+    bill_discount: Money = 0  # 0032
     lines: list[ReceiptLineOut] = []
     created_at: datetime
 

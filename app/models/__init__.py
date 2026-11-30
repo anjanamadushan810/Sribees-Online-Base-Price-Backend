@@ -735,6 +735,8 @@ class Receipt(Base):
     notes: Mapped[str | None] = mapped_column(Text)
     total: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     transport_charge: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0"))
+    # the bill's discount spread over its lines (0032): printed prices minus the invoice total
+    bill_discount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0"))
     journal_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     received_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.user_id"))

@@ -215,7 +215,7 @@ async def receive_goods(
         scope=scoped_branches(p, None),
         # owner 2026-11-27: one ordered product may come in parts with their own price and
         # expiry (30 + 18 of 48); each part is its own batch, together within what is due
-        split_lines=True)
+        split_lines=True, bill_discount=body.bill_discount)
     names = await _names(db, Product, Product.product_id, [ln.product_id for ln in receipt.lines])
     return _receipt_out(receipt, names)
 

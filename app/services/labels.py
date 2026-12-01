@@ -14,7 +14,16 @@ from decimal import Decimal
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Branch, Label, LabelRange, Product, ReceiptLine, StockBatch
+from app.models import (
+    AdjustmentLine,
+    Branch,
+    Label,
+    LabelRange,
+    Product,
+    ReceiptLine,
+    StockAdjustment,
+    StockBatch,
+)
 from app.services import audit, settings
 from app.services.actors import Actor
 from app.services.errors import Conflict, NotFound, SupplyError
@@ -113,8 +122,24 @@ class LinkResult:
 
 
 async def _labels_on(db: AsyncSession, batch_id: uuid.UUID) -> int:
-    return await db.scalar(select(func.count()).select_from(Label)
-                           .where(Label.batch_id == batch_id)) or 0
+    """Pieces covered by the labels on a batch (a box QR covers its box, owner 2026-12-01)."""
+    return int(await db.scalar(select(func.coalesce(func.sum(Label.units), 0))
+                               .where(Label.batch_id == batch_id)) or 0)
+
+
+async def picked_on(db: AsyncSession, number: str) -> int:
+    """Pieces of a label held for orders that are not settled yet."""
+    from app.models import Pick  # noqa: PLC0415
+
+    return int(await db.scalar(select(func.coalesce(func.sum(Pick.qty), 0)).where(
+        Pick.label == number, Pick.status == "picked", Pick.by_weight.is_(False))) or 0)
+
+
+async def remaining(db: AsyncSession, row: Label) -> int:
+    """Pieces still free on a label: not sold, not counted missing, not held for an order."""
+    if row.status not in ("linked", "used"):
+        return 0
+    return max(row.units - row.units_out - await picked_on(db, row.number), 0)
 
 
 def label_limit(batch: StockBatch, product: Product) -> int:
@@ -126,7 +151,10 @@ def label_limit(batch: StockBatch, product: Product) -> int:
 
 
 async def link(db: AsyncSession, actor: Actor, *, batch: StockBatch, numbers: list[str],
-               scope: set[uuid.UUID] | None = None, held_release: bool = False) -> LinkResult:
+               scope: set[uuid.UUID] | None = None, held_release: bool = False,
+               units: dict[str, int] | None = None) -> LinkResult:
+    """Put printed labels on a batch. `units` gives the pieces a box QR covers (owner
+    2026-12-01: one QR per box); every other label covers one piece (or one bag)."""
     if scope is not None and batch.branch_id not in scope:
         raise NotFound("batch not found")
     if not numbers:
@@ -156,23 +184,34 @@ async def link(db: AsyncSession, actor: Actor, *, batch: StockBatch, numbers: li
         if row.status != "printed":
             where = "this batch" if row.batch_id == batch.batch_id else "another batch"
             raise Conflict(f"label {n} is already {row.status} on {where}")
+    each = {parse_number(k): int(v) for k, v in (units or {}).items()}
+    if any(k not in seen for k in each):
+        raise SupplyError("a box size was given for a label that is not being linked")
+    if any(v < 1 for v in each.values()):
+        raise SupplyError("a box QR covers at least one piece")
+    if product.unit == "kg" and any(v > 1 for v in each.values()):
+        raise SupplyError(f"{product.name} is kept by weight: one QR per bag, not per box")
+    adding = sum(each.get(n, 1) for n in parsed)
     already = await _labels_on(db, batch.batch_id)
     limit = label_limit(batch, product)
-    if already + len(parsed) > limit:
-        raise SupplyError(f"{product.name}: {already + len(parsed)} labels for {limit} "
-                          "received; one label per unit")
+    if already + adding > limit:
+        raise SupplyError(f"{product.name}: labels for {already + adding} pieces but {limit} "
+                          "received; one label per unit (or one per box of its size)")
     now = datetime.now(UTC)
     for n in parsed:
         row = rows[n]
+        row.units, row.units_out = each.get(n, 1), 0
         row.status, row.batch_id, row.linked_by, row.linked_at = (
             "linked", batch.batch_id, actor.user_id, now)
     await db.flush()
     await audit.record(db, user_id=actor.user_id, action="labels.link", entity="stock_batch",
                        entity_id=batch.batch_id,
                        after={"batch_no": batch.batch_no, "count": len(parsed),
-                              "first": parsed[0], "last": parsed[-1]},
+                              "pieces": adding, "first": parsed[0], "last": parsed[-1],
+                              **({"boxes": {n: v for n, v in each.items() if v > 1}}
+                                 if any(v > 1 for v in each.values()) else {})},
                        ip_address=actor.ip_address)
-    return LinkResult(batch.batch_id, parsed, already + len(parsed))
+    return LinkResult(batch.batch_id, parsed, already + adding)
 
 
 async def next_free(db: AsyncSession, *, start: str, count: int) -> list[str]:
@@ -206,7 +245,8 @@ async def lookup(db: AsyncSession, raw: str, scope: set[uuid.UUID] | None = None
     rng = await db.get(LabelRange, row.range_id)
     out = {"number": number, "status": row.status, "range_no": rng.range_no,
            "linked_at": row.linked_at, "used_at": row.used_at, "used_ref": row.used_ref,
-           "batch": None}
+           "units": row.units, "units_out": row.units_out, "is_box": row.units > 1,
+           "left": await remaining(db, row), "batch": None}
     if row.batch_id is not None:
         batch = await db.get(StockBatch, row.batch_id)
         if scope is not None and batch.branch_id not in scope:
@@ -218,4 +258,49 @@ async def lookup(db: AsyncSession, raw: str, scope: set[uuid.UUID] | None = None
                         "received_date": batch.received_date,
                         "expiry_date": batch.expiry_date, "qty_on_hand": batch.qty_on_hand,
                         "status": batch.status}
+    return out
+
+
+# ---------------------------------------------------------------- count by box QR
+async def count_box(db: AsyncSession, actor: Actor, raw: str, *, counted: int,
+                    scope: set[uuid.UUID] | None = None, notes: str | None = None) -> dict:
+    """Stock count by scanning a box QR (owner 2026-12-01): the app shows what the box should
+    hold, staff type what is really in it. A difference becomes a count adjustment approved
+    like any other loss; when it posts, the box's units_out follows (stock_control)."""
+    from app.services import stock_control  # noqa: PLC0415 -- stock_control is heavier
+
+    number = parse_number(raw)
+    row = await db.get(Label, number, with_for_update=True)
+    if row is None:
+        raise NotFound(f"label {number} was never printed by Sribees Supply")
+    if row.units <= 1:
+        raise SupplyError(f"label {number} is a one-piece QR; count it with the batch")
+    if row.status != "linked":
+        raise Conflict(f"box {number} is {row.status}")
+    batch = await db.get(StockBatch, row.batch_id, with_for_update=True)
+    if scope is not None and batch.branch_id not in scope:
+        raise NotFound(f"label {number} belongs to another branch")
+    expected = await remaining(db, row)
+    if await picked_on(db, number):
+        raise Conflict(f"box {number} has pieces scanned for an order not sent yet; count it "
+                       "after that order goes")
+    if not (0 <= counted <= row.units):
+        raise SupplyError(f"count between 0 and {row.units} pieces (the box size)")
+    diff = counted - expected
+    if diff > 0 and diff > row.units_out:
+        raise SupplyError(f"box {number} cannot hold more than {row.units} pieces")
+    out = {"number": number, "expected": expected, "counted": counted, "difference": diff,
+           "adjustment_no": None, "status": "matches"}
+    if diff == 0:
+        return out
+    pending = await db.scalar(select(func.count()).select_from(AdjustmentLine)
+                              .join(StockAdjustment,
+                                    StockAdjustment.adjustment_id == AdjustmentLine.adjustment_id)
+                              .where(AdjustmentLine.label == number,
+                                     StockAdjustment.status == "pending_approval"))
+    if pending:
+        raise Conflict(f"box {number} already has a count waiting for approval")
+    adj = await stock_control.count_label(db, actor, batch=batch, label=number, change=diff,
+                                          notes=notes)
+    out.update(adjustment_no=adj.adjustment_no, status=adj.status)
     return out

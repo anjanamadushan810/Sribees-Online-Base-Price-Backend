@@ -75,6 +75,32 @@ class ReceiptLineIn:
     # owner 2026-11-29: arrived damaged -- set aside without QR labels, never sold; its batch is
     # 'quarantine' until the owner/manager decides replacement or loss (app/services/damaged.py)
     damaged: bool = False
+    # owner 2026-12-01: one QR per closed box -- each of box_labels covers box_size pieces;
+    # `labels` are the loose pieces. len(box_labels) * box_size + len(labels) = paid + free
+    box_labels: tuple[str, ...] = ()
+    box_size: int | None = None
+
+    def label_units(self) -> dict[str, int]:
+        return {n: self.box_size for n in self.box_labels} if self.box_size else {}
+
+
+def check_boxes(name: str, *, box_labels, box_size: int | None, loose: int, pieces: int,
+                by_weight: bool = False, hold: bool = False, damaged: bool = False) -> None:
+    """The box rules shared by the staff app draft and the web receive (owner 2026-12-01)."""
+    if not box_labels:
+        if box_size is not None:
+            raise SupplyError(f"{name}: scan the box QR labels, or clear the box size")
+        return
+    if damaged or hold:
+        raise SupplyError(f"{name}: damaged or held goods take no QR labels")
+    if by_weight:
+        raise SupplyError(f"{name} is kept by weight: one QR per bag, not per box")
+    if box_size is None or not (2 <= box_size <= MAX_UNITS):
+        raise SupplyError(f"{name}: enter how many pieces are in one box (2 or more)")
+    got = len(box_labels) * box_size + loose
+    if got != pieces:
+        raise SupplyError(f"{name}: {len(box_labels)} boxes x {box_size} + {loose} loose = {got}"
+                          f" pieces, but {pieces} came")
 
 
 async def _unordered(db: AsyncSession, order: SupplyOrder, ln: ReceiptLineIn, n: int, *,
@@ -439,7 +465,7 @@ async def receive(
 
     total = ZERO
     received: list[tuple[ReceiptLine, object]] = []
-    to_label: list[tuple[object, tuple[str, ...]]] = []
+    to_label: list[tuple[object, tuple[str, ...], dict[str, int]]] = []
     for n, (c, landed) in enumerate(zip(checked, shares, strict=True), start=1):
         ln, ol = c.line, c.order_line
         batch = await stock.create_batch(
@@ -466,8 +492,8 @@ async def receive(
                           final=((c.value + landed) / pieces).quantize(CENT, ROUND_HALF_UP),
                           before=(c.value / pieces).quantize(CENT, ROUND_HALF_UP),
                           mrp=ln.mrp or ol.mrp)
-        if ln.labels:
-            to_label.append((batch, ln.labels))
+        if ln.labels or ln.box_labels:
+            to_label.append((batch, ln.labels + ln.box_labels, ln.label_units()))
         total += c.value + landed
     receipt.total = total
     await db.flush()
@@ -495,8 +521,8 @@ async def receive(
                          user_id=actor.user_id,
                          journal_id=journal.journal_id if journal else None)
 
-    for batch, numbers in to_label:
-        await labels.link(db, actor, batch=batch, numbers=list(numbers))
+    for batch, numbers, units in to_label:
+        await labels.link(db, actor, batch=batch, numbers=list(numbers), units=units)
 
     left = _outstanding(order, got)
     order.status = "received"  # a short delivery closes the order too (owner 2026-11-26)
@@ -527,7 +553,8 @@ async def receive(
 async def _labels_free_of_drafts(db: AsyncSession, lines: list[ReceiptLineIn],
                                  draft_id: uuid.UUID | None) -> None:
     """A QR label reserved by a staff-app draft belongs to that draft (plan 2026-11-27)."""
-    numbers = sorted({labels.parse_number(n) for ln in lines for n in ln.labels})
+    numbers = sorted({labels.parse_number(n) for ln in lines
+                      for n in (*ln.labels, *ln.box_labels)})
     if not numbers:
         return
     # the same lock a phone's scan takes: a hold cannot slip in between this check and linking
@@ -590,6 +617,12 @@ async def _check_line(db: AsyncSession, order: SupplyOrder, order_lines: dict, g
                               "without labels yet")
         if ln.labels:
             raise SupplyError(f"{product.name}: a part held without QR takes no labels")
+    if ln.box_labels or ln.box_size is not None:
+        check_boxes(product.name, box_labels=ln.box_labels, box_size=ln.box_size,
+                    loose=len(ln.labels), pieces=ln.units + ln.free_units,
+                    by_weight=product.unit == "kg", hold=ln.hold, damaged=ln.damaged)
+    elif ln.damaged or ln.hold:
+        pass
     elif labels_required:
         pieces = ln.units + ln.free_units
         if product.unit != "kg" and len(ln.labels) != pieces:

@@ -38,8 +38,9 @@ async def expiring(db: AsyncSession, scope: set[uuid.UUID] | None,
     rows = (await db.execute(q)).all()
     ids = [b.batch_id for b, *_ in rows]
     labelled = dict((await db.execute(
-        select(Label.batch_id, func.count()).where(Label.batch_id.in_(ids),
-                                                   Label.status == "linked")
+        # pieces still under a QR on the shelf (a box QR counts what is left in it)
+        select(Label.batch_id, func.sum(Label.units - Label.units_out))
+        .where(Label.batch_id.in_(ids), Label.status == "linked")
         .group_by(Label.batch_id))).all()) if ids else {}
     items = []
     for batch, product, days, image, name_si, branch_name in rows:

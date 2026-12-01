@@ -196,6 +196,9 @@ class ReceiptLineIn(BaseModel):
     mrp: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     product_id: uuid.UUID | None = None
     labels: tuple[str, ...] = Field(default=(), max_length=5000)
+    # owner 2026-12-01: one QR per closed box; `labels` are the loose pieces
+    box_labels: tuple[str, ...] = Field(default=(), max_length=5000)
+    box_size: int | None = Field(default=None, ge=2, le=1_000_000)
     # the bill's price per unit (owner 2026-11-26); the order's price when left out
     unit_price: PriceIn | None = None
     # the shop's prices, only when staff change them (empty = Online keeps its own)

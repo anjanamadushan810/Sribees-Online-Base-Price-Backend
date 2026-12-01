@@ -75,6 +75,7 @@ async def pick(db: AsyncSession, *, order_id: uuid.UUID, order_number: str | Non
         raise SupplyError("the order line quantity is not valid")
 
     free = batch.qty_on_hand - await _reserved(db, batch.batch_id)
+    from_box = False
     open_picks = await _item_picks(db, order_id, item_id)
     by_weight = product.unit == "kg"
     if by_weight:
@@ -93,6 +94,23 @@ async def pick(db: AsyncSession, *, order_id: uuid.UUID, order_number: str | Non
             if done + qty > need * WEIGHT_SLACK:
                 raise SupplyError(f"{product.name}: {done + qty} kg is more than the "
                                   f"{need} kg ordered")
+    elif label.units > 1:
+        # one QR per box (owner 2026-12-01): one scan takes what the order line still needs,
+        # up to what is left in the box -- nobody types a number
+        if weight_kg is not None:
+            raise SupplyError(f"{product.name} is counted in pieces, not weighed")
+        recent = open_picks[-1] if open_picks else None
+        if (recent is not None and recent.label == number
+                and datetime.now(UTC) - recent.picked_at < timedelta(seconds=20)):
+            return await item_summary(db, order_id, item_id)  # a retry after a timeout
+        need = ordered_qty - _pieces(open_picks)
+        if need <= 0:
+            raise SupplyError(f"all {ordered_qty} of {product.name} are already scanned")
+        left = await label_svc.remaining(db, label)
+        if left <= 0:
+            raise Conflict(f"box {number} is empty; scan another box or QR")
+        qty = Decimal(min(need, left))
+        from_box = True
     else:
         if weight_kg is not None:
             raise SupplyError(f"{product.name} is counted in pieces, not weighed")
@@ -104,7 +122,7 @@ async def pick(db: AsyncSession, *, order_id: uuid.UUID, order_number: str | Non
             where = ("this order" if taken.online_order_id == order_id
                      else f"order {taken.order_number or taken.online_order_id}")
             raise Conflict(f"label {number} is already scanned for {where}")
-        if len(open_picks) >= ordered_qty:
+        if _pieces(open_picks) >= ordered_qty:
             raise SupplyError(f"all {ordered_qty} of {product.name} are already scanned")
         qty = Decimal("1")
     if qty > free:
@@ -112,6 +130,7 @@ async def pick(db: AsyncSession, *, order_id: uuid.UUID, order_number: str | Non
     db.add(Pick(online_order_id=order_id, order_number=order_number, order_item_id=item_id,
                 online_branch_id=online_branch_id, product_id=product.product_id,
                 label=number, batch_id=batch.batch_id, qty=qty, by_weight=by_weight,
+                from_box=from_box,
                 picked_by=(picked_by or "")[:120] or None))
     await db.flush()
     return await item_summary(db, order_id, item_id)
@@ -130,11 +149,18 @@ async def unpick(db: AsyncSession, *, order_id: uuid.UUID, raw_label: str) -> in
     return 1
 
 
+def _pieces(rows: list[Pick]) -> int:
+    return sum(int(p.qty) for p in rows if not p.by_weight)
+
+
 async def item_summary(db: AsyncSession, order_id: uuid.UUID, item_id: uuid.UUID) -> dict:
     rows = await _item_picks(db, order_id, item_id)
-    return {"order_item_id": str(item_id), "scanned_units": sum(1 for p in rows if not p.by_weight),
+    return {"order_item_id": str(item_id), "scanned_units": _pieces(rows),
             "scanned_kg": str(sum((p.qty for p in rows if p.by_weight), ZERO)),
-            "labels": [p.label for p in rows]}
+            "labels": [p.label for p in rows],
+            # a box QR scan takes several pieces at once (owner 2026-12-01)
+            "scans": [{"label": p.label, "qty": f"{p.qty.normalize():f}",
+                       "by_weight": p.by_weight} for p in rows]}
 
 
 async def order_summary(db: AsyncSession, order_id: uuid.UUID) -> dict:
@@ -149,7 +175,7 @@ async def order_summary(db: AsyncSession, order_id: uuid.UUID) -> dict:
         if p.by_weight:
             it["scanned_kg"] += p.qty
         else:
-            it["scanned_units"] += 1
+            it["scanned_units"] += int(p.qty)
         it["labels"].append(p.label)
     for it in items.values():
         it["scanned_kg"] = str(it["scanned_kg"])
@@ -207,8 +233,10 @@ async def consume(db: AsyncSession, order_id: uuid.UUID, number: str | None,
     for p in rows:
         if not p.by_weight:
             label = await db.get(Label, p.label, with_for_update=True)
-            label.status, label.used_at = "used", now
-            label.used_ref = f"online:{number or order_id}"[:80]
+            label.units_out = min(label.units_out + int(p.qty), label.units)
+            if label.units_out >= label.units:  # a box QR: only when the box is empty
+                label.status, label.used_at = "used", now
+                label.used_ref = f"online:{number or order_id}"[:80]
         else:
             batch = batches[p.batch_id]
             if batch.qty_on_hand == 0:  # the bag is empty
@@ -248,7 +276,13 @@ async def give_back(db: AsyncSession, order_id: uuid.UUID, number: str | None,
                if p.qty_returned < p.qty]
         pieces = [p for p in out if not p.by_weight]
         bags = [p for p in out if p.by_weight]
-        back += [(p, p.qty - p.qty_returned) for p in pieces[:want]]
+        left, took = want, 0
+        for p in pieces:  # a box QR pick may hold several pieces (owner 2026-12-01)
+            if left <= 0:
+                break
+            q = min(p.qty - p.qty_returned, Decimal(left))
+            back.append((p, q))
+            left, took = left - int(q), took + int(q)
         key = f"{order_id}:{item_id}"
         if bags:
             # units our bags covered: the ordered units less the fulfilment partner's part of
@@ -261,7 +295,7 @@ async def give_back(db: AsyncSession, order_id: uuid.UUID, number: str | None,
             total = Decimal(max(own_units, 1))
             share = min(Decimal(want), total) / total
         else:
-            own_back[key] = own_back.get(key, 0) + len(pieces[:want])
+            own_back[key] = own_back.get(key, 0) + took
         if bags and own_units > 0:
             for p in bags:
                 q = min(p.qty - p.qty_returned, (p.qty * share).quantize(Decimal("0.001")))
@@ -291,6 +325,8 @@ async def give_back(db: AsyncSession, order_id: uuid.UUID, number: str | None,
             p.status = "returned"
         p.return_move_id, p.settled_at = mv.move_id, now
         label = await db.get(Label, p.label, with_for_update=True)
+        if not p.by_weight:
+            label.units_out = max(label.units_out - int(q), 0)
         if not p.by_weight or label.status == "used":
             label.status, label.used_at, label.used_ref = "linked", None, None
     await db.flush()

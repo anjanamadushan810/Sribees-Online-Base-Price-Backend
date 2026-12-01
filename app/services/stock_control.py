@@ -23,6 +23,7 @@ from app.models import (
     AdjustmentLine,
     Branch,
     CountLine,
+    Label,
     Product,
     StockAdjustment,
     StockBatch,
@@ -33,6 +34,7 @@ from app.models import (
 from app.services import audit, ledger, settings, stock
 from app.services.actors import Actor, _now
 from app.services.errors import Conflict, Forbidden, NotFound, SupplyError
+from app.services.picks import colombo_today
 
 SOURCE = "inventory"
 ZERO = Decimal("0")
@@ -93,6 +95,7 @@ async def _new_adjustment(
     changes: list[tuple[StockBatch, Decimal]],
     value: Decimal | None = None,
     source_id: uuid.UUID | None = None,
+    label: str | None = None,
 ) -> StockAdjustment:
     """Record a request. Its value is estimated now and fixed when it posts."""
     if value is None:
@@ -113,7 +116,7 @@ async def _new_adjustment(
         notes=notes,
         requested_by=actor.user_id,
         source_id=source_id,
-        lines=[AdjustmentLine(line_no=n, batch_id=b.batch_id, qty_change=c)
+        lines=[AdjustmentLine(line_no=n, batch_id=b.batch_id, qty_change=c, label=label)
                for n, (b, c) in enumerate(changes, start=1)],
     )
     db.add(adj)
@@ -167,6 +170,9 @@ async def _post_adjustment(db: AsyncSession, actor: Actor, adj: StockAdjustment)
                          move_date=adj.adjustment_date, doc_type="adjustment",
                          doc_id=adj.adjustment_id, user_id=actor.user_id,
                          journal_id=journal.journal_id if journal else None)
+    for _batch, ln, _value in planned:
+        if ln.label is not None:  # counted by its box QR: the box follows (owner 2026-12-01)
+            await _box_follows(db, ln.label, int(ln.qty_change), adj.adjustment_no)
     adj.value = total
     adj.status = "posted"
     adj.approved_by = actor.user_id
@@ -178,6 +184,27 @@ async def _post_adjustment(db: AsyncSession, actor: Actor, adj: StockAdjustment)
     await audit.record(db, user_id=actor.user_id, action=f"{adj.kind}.post",
                        entity="stock_adjustment", entity_id=adj.adjustment_id,
                        after={"value": str(total)}, ip_address=actor.ip_address)
+
+
+async def _box_follows(db: AsyncSession, number: str, change: int, ref: str) -> None:
+    label = await db.get(Label, number, with_for_update=True)
+    out = label.units_out - change
+    if not (0 <= out <= label.units):
+        raise Conflict(f"box {number} changed since it was counted; count it again")
+    label.units_out = out
+    if out == label.units and label.status == "linked":
+        label.status, label.used_at, label.used_ref = "used", _now(), f"count:{ref}"[:80]
+    elif out < label.units and label.status == "used":
+        label.status, label.used_at, label.used_ref = "linked", None, None
+
+
+async def count_label(db: AsyncSession, actor: Actor, *, batch: StockBatch, label: str,
+                      change: int, notes: str | None) -> StockAdjustment:
+    """A count of one box QR (labels.count_box): one count adjustment on its batch."""
+    return await _new_adjustment(
+        db, actor, branch_id=batch.branch_id, kind="count", reason="count",
+        adjustment_date=colombo_today(), notes=(notes or f"Box QR {label} counted")[:500],
+        changes=[(batch, Decimal(change))], label=label)
 
 
 async def get_adjustment(

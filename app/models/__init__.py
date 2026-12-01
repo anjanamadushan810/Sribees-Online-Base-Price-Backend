@@ -673,6 +673,8 @@ class AdjustmentLine(Base):
     )
     qty_change: Mapped[Decimal] = mapped_column(Numeric(14, 3))
     value: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    # 0034: counted by scanning this box QR; posting moves the box's units_out
+    label: Mapped[str | None] = mapped_column(String(10), ForeignKey("labels.number"))
 
 
 class StockCount(Base):
@@ -865,6 +867,9 @@ class Label(Base):
     linked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     used_ref: Mapped[str | None] = mapped_column(String(80))
+    # 0034: one QR per box -- pieces this QR covers, and pieces gone from it
+    units: Mapped[int] = mapped_column(Integer, default=1)
+    units_out: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class Pick(Base):
@@ -893,6 +898,7 @@ class Pick(Base):
         BigInteger, ForeignKey("stock_moves.move_id"))
     journal_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     qty_returned: Mapped[Decimal] = mapped_column(Numeric(14, 3), default=Decimal("0"))
+    from_box: Mapped[bool] = mapped_column(Boolean, default=False)  # 0034: a box QR pick
 
 
 class OnlineEventFailure(Base):
@@ -983,6 +989,7 @@ class ReceiptDraftLine(Base):
     selling_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     hold: Mapped[bool] = mapped_column(Boolean, default=False)  # 0029: kept aside without QR
     damaged: Mapped[bool] = mapped_column(Boolean, default=False)  # 0031: set aside, no QR
+    box_size: Mapped[int | None] = mapped_column(Integer)  # 0034: pieces per box QR
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.user_id"))
     created_at: Mapped[datetime] = _created()
@@ -1000,6 +1007,7 @@ class ReceiptDraftLabel(Base):
     reserved_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.user_id"))
     reserved_at: Mapped[datetime] = _created()
+    units: Mapped[int] = mapped_column(Integer, default=1)  # 0034: a box QR covers several
 
 
 class PriceReview(Base):

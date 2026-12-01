@@ -105,8 +105,11 @@ async def is_held(db: AsyncSession, batch_id: uuid.UUID) -> bool:
 
 
 async def release(db: AsyncSession, actor: Actor, receipt_line_id: uuid.UUID, *,
-                  numbers: list[str], scope: set[uuid.UUID] | None) -> dict:
-    """Stick QR labels on `len(numbers)` held units: they go into the shop (and Online)."""
+                  numbers: list[str], scope: set[uuid.UUID] | None,
+                  box_numbers: list[str] | tuple[str, ...] = (),
+                  box_size: int | None = None) -> dict:
+    """Stick QR labels on held units: one per piece (`numbers`), or one per closed box of
+    `box_size` pieces (`box_numbers`, owner 2026-12-01). They go into the shop (and Online)."""
     line = await db.get(ReceiptLine, receipt_line_id)
     if line is None or not line.hold:
         raise NotFound("held goods not found")
@@ -117,21 +120,26 @@ async def release(db: AsyncSession, actor: Actor, receipt_line_id: uuid.UUID, *,
     product = await db.get(Product, batch.product_id)
     if product.unit == "kg":
         raise SupplyError(f"{product.name} is kept by weight: it cannot be held")
-    if not numbers:
+    if not numbers and not box_numbers:
         raise SupplyError("scan the QR label of each unit taken in")
+    if box_numbers and (box_size is None or box_size < 2):
+        raise SupplyError(f"{product.name}: enter how many pieces are in one box (2 or more)")
+    pieces = len(numbers) + len(box_numbers) * (box_size or 0)
     # serialise releases of one line: the batch row lock above
     left = _left(line, batch, (await _released(db, [line.receipt_line_id])).get(
         line.receipt_line_id, 0))
-    if len(numbers) > left:
-        raise SupplyError(f"{product.name}: {len(numbers)} labels but only {left} held "
+    if pieces > left:
+        raise SupplyError(f"{product.name}: labels for {pieces} pieces but only {left} held "
                           "units are left")
     from app.services.receiving import ReceiptLineIn, _labels_free_of_drafts  # noqa: PLC0415
     await _labels_free_of_drafts(
-        db, [ReceiptLineIn(order_line_id=None, units=1, labels=tuple(numbers))], None)
-    linked = await labels.link(db, actor, batch=batch, numbers=numbers, held_release=True)
+        db, [ReceiptLineIn(order_line_id=None, units=1, labels=tuple(numbers),
+                           box_labels=tuple(box_numbers))], None)
+    linked = await labels.link(db, actor, batch=batch, numbers=[*numbers, *box_numbers],
+                               held_release=True, units={n: box_size for n in box_numbers})
     row = StockRelease(release_id=uuid.uuid4(), receipt_line_id=line.receipt_line_id,
                        batch_id=batch.batch_id, branch_id=batch.branch_id,
-                       units=len(linked.linked), created_by=actor.user_id,
+                       units=pieces, created_by=actor.user_id,
                        send_status="pending" if get_settings().online_stock_in else "off")
     db.add(row)
     await db.flush()

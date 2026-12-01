@@ -123,8 +123,13 @@ async def view(db: AsyncSession, draft: ReceiptDraft, order: SupplyOrder) -> dic
     held = list(await db.scalars(select(ReceiptDraftLabel).where(
         ReceiptDraftLabel.draft_id == draft.draft_id).order_by(ReceiptDraftLabel.reserved_at)))
     by_line: dict[uuid.UUID | None, list[str]] = {}
+    boxes: dict[uuid.UUID | None, list[str]] = {}
     for h in held:
-        by_line.setdefault(h.draft_line_id, []).append(h.number)
+        if h.units > 1 and h.draft_line_id is not None:
+            boxes.setdefault(h.draft_line_id, []).append(h.number)
+        else:
+            by_line.setdefault(h.draft_line_id, []).append(h.number)
+    last_box = await last_box_sizes(db, [ol.online_variant_id for ol in order.lines])
     photos: dict[uuid.UUID | None, list[uuid.UUID]] = {}
     for pid, lid in (await db.execute(select(DamagePhoto.photo_id, DamagePhoto.draft_line_id)
                                       .where(DamagePhoto.draft_id == draft.draft_id)
@@ -146,6 +151,7 @@ async def view(db: AsyncSession, draft: ReceiptDraft, order: SupplyOrder) -> dic
             "due": max(ol.units - got.get(ol.line_id, 0) - taking.get(ol.line_id, 0), 0),
             "unit_price": f"{ol.unit_price:.2f}",
             "mrp": None if ol.mrp is None else f"{ol.mrp:.2f}",
+            "box_size": last_box.get(ol.online_variant_id),  # last time's pieces per box
         } for ol in order.lines],
         "lines": [{
             "draft_line_id": ln.draft_line_id, "order_line_id": ln.order_line_id,
@@ -158,11 +164,30 @@ async def view(db: AsyncSession, draft: ReceiptDraft, order: SupplyOrder) -> dic
             "mrp": None if ln.mrp is None else f"{ln.mrp:.2f}",
             "unit_price": None if ln.unit_price is None else f"{ln.unit_price:.2f}",
             "labels": by_line.get(ln.draft_line_id, []), "hold": ln.hold,
+            "box_labels": boxes.get(ln.draft_line_id, []), "box_size": ln.box_size,
             "damaged": ln.damaged, "photos": photos.get(ln.draft_line_id, []),
         } for ln in lines],
         "loose_labels": by_line.get(None, []),
         "loose_photos": photos.get(None, []),
     }
+
+
+async def last_box_sizes(db: AsyncSession, variant_ids) -> dict[uuid.UUID, int]:
+    """Pieces per box the staff typed last time for each pack size (owner 2026-12-01: offered
+    as the default; the same product may come in different boxes, so it can be changed)."""
+    wanted = {v for v in variant_ids if v is not None}
+    if not wanted:
+        return {}
+    variant = func.coalesce(ReceiptDraftLine.online_variant_id, SupplyOrderLine.online_variant_id)
+    rows = (await db.execute(
+        select(variant, ReceiptDraftLine.box_size)
+        .outerjoin(SupplyOrderLine, SupplyOrderLine.line_id == ReceiptDraftLine.order_line_id)
+        .where(ReceiptDraftLine.box_size.is_not(None), variant.in_(wanted))
+        .order_by(ReceiptDraftLine.created_at.desc()))).all()
+    out: dict[uuid.UUID, int] = {}
+    for vid, size in rows:
+        out.setdefault(vid, size)
+    return out
 
 
 # ---------------------------------------------------------------- QR labels
@@ -245,6 +270,9 @@ class DraftLineIn:
     # arrived damaged (owner 2026-11-29): no QR labels, at least one photo uploaded first
     damaged: bool = False
     photo_ids: tuple[uuid.UUID, ...] = ()
+    # owner 2026-12-01: one QR per closed box of box_size pieces; `labels` = loose pieces
+    box_labels: tuple[str, ...] = ()
+    box_size: int | None = None
 
 
 async def _resolve(db: AsyncSession, order: SupplyOrder,
@@ -288,9 +316,15 @@ async def add_line(db: AsyncSession, actor: Actor, draft: ReceiptDraft, order: S
     if body.mrp is not None and body.mrp < 0:
         raise SupplyError(f"{name}: the MRP cannot be below zero")
     numbers = [labels.parse_number(n) for n in body.labels]
-    if len(set(numbers)) != len(numbers):
+    box_numbers = [labels.parse_number(n) for n in body.box_labels]
+    if len(set(numbers + box_numbers)) != len(numbers) + len(box_numbers):
         raise SupplyError(f"{name}: a QR label was scanned twice")
     pieces = body.units + body.free_units
+    if box_numbers or body.box_size is not None:
+        receiving.check_boxes(name, box_labels=box_numbers, box_size=body.box_size,
+                              loose=len(numbers), pieces=pieces,
+                              by_weight=body.weight_kg is not None, hold=body.hold,
+                              damaged=body.damaged)
     photos: list[DamagePhoto] = []
     if body.damaged:  # owner 2026-11-29: set aside, photographed, decided later
         if body.hold:
@@ -317,13 +351,13 @@ async def add_line(db: AsyncSession, actor: Actor, draft: ReceiptDraft, order: S
             raise SupplyError(f"{name}: weighed goods cannot be held without labels yet")
         if numbers:
             raise SupplyError(f"{name}: a part held without QR takes no labels")
-    elif body.weight_kg is None and len(numbers) != pieces:
+    elif body.weight_kg is None and not box_numbers and len(numbers) != pieces:
         raise SupplyError(f"{name}: {pieces} units need {pieces} QR labels, "
                           f"{len(numbers)} scanned")
     if body.weight_kg is not None and not numbers and not body.hold:
         raise SupplyError(f"{name}: scan the QR label on each bag")
     code = barcodes.normalise(body.barcode) if body.barcode else None
-    for n in numbers:
+    for n in numbers + box_numbers:
         await reserve(db, actor, draft, n)  # refuses one already on another product
     line = ReceiptDraftLine(
         draft_line_id=uuid.uuid4(), draft_id=draft.draft_id,
@@ -332,14 +366,15 @@ async def add_line(db: AsyncSession, actor: Actor, draft: ReceiptDraft, order: S
         expiry_date=body.expiry_date, mfg_date=body.mfg_date, mrp=body.mrp,
         unit_price=body.unit_price, listed_price=body.listed_price,
         selling_price=body.selling_price, hold=body.hold, damaged=body.damaged,
-        created_by=actor.user_id)
+        box_size=body.box_size if box_numbers else None, created_by=actor.user_id)
     db.add(line)
     await db.flush()
     for ph in photos:
         ph.draft_line_id = line.draft_line_id
-    for n in numbers:
+    for n in numbers + box_numbers:
         held = await db.get(ReceiptDraftLabel, n)
         held.draft_line_id = line.draft_line_id
+        held.units = body.box_size if n in box_numbers else 1
     draft.updated_at = datetime.now(UTC)
     await db.flush()
     return line
@@ -373,8 +408,9 @@ async def finish(db: AsyncSession, actor: Actor, draft: ReceiptDraft, *, receive
         raise SupplyError(f"{len(loose)} scanned QR labels are not on any product: save that "
                           "product or remove them")
     of_line: dict[uuid.UUID, list[str]] = {}
+    box_of: dict[uuid.UUID, list[str]] = {}
     for h in held:
-        of_line.setdefault(h.draft_line_id, []).append(h.number)
+        (box_of if h.units > 1 else of_line).setdefault(h.draft_line_id, []).append(h.number)
     for ln in lines:
         if not (ln.damaged and ln.expiry_date is None):
             check_expiry(ln.expiry_date, received_date, ln.mfg_date)
@@ -388,7 +424,9 @@ async def finish(db: AsyncSession, actor: Actor, draft: ReceiptDraft, *, receive
             expiry_date=ln.expiry_date, mfg_date=ln.mfg_date, mrp=ln.mrp,
             unit_price=ln.unit_price, listed_price=ln.listed_price,
             selling_price=ln.selling_price, hold=ln.hold, damaged=ln.damaged,
-            labels=tuple(sorted(of_line.get(ln.draft_line_id, []))))
+            labels=tuple(sorted(of_line.get(ln.draft_line_id, []))),
+            box_labels=tuple(sorted(box_of.get(ln.draft_line_id, []))),
+            box_size=ln.box_size if box_of.get(ln.draft_line_id) else None)
             for ln in lines])
     # receipt line n is draft line n (receive keeps the order): the photos follow their goods
     for ln, row in zip(lines, receipt.lines, strict=True):

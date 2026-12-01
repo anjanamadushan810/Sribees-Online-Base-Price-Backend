@@ -42,6 +42,9 @@ class LineIn(BaseModel):
     listed_price: PriceIn | None = None
     selling_price: PriceIn | None = None
     labels: list[str] = Field(default=[], max_length=5000)
+    # owner 2026-12-01: one QR per closed box; `labels` are the loose pieces
+    box_labels: list[str] = Field(default=[], max_length=5000)
+    box_size: int | None = Field(default=None, ge=2, le=1_000_000)
     hold: bool = False  # kept aside without QR labels (owner 2026-11-27)
     damaged: bool = False  # arrived damaged: no labels, photos first (owner 2026-11-29)
     photo_ids: list[uuid.UUID] = Field(default=[], max_length=5)
@@ -99,6 +102,7 @@ async def add_line(draft_id: uuid.UUID, body: LineIn, request: Request,
     d, order = await _draft(db, p, draft_id)
     data = body.model_dump()
     data["labels"] = tuple(data["labels"])
+    data["box_labels"] = tuple(data["box_labels"])
     data["photo_ids"] = tuple(data["photo_ids"])
     await drafts.add_line(db, _actor(p, request), d, order, drafts.DraftLineIn(**data))
     return await drafts.view(db, d, order)

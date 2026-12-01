@@ -20,6 +20,9 @@ class ReleaseIn(BaseModel):
     # or a strip of labels: the next `count` unused ones from `start`
     start: str | None = None
     count: int | None = Field(default=None, gt=0, le=1000)
+    # owner 2026-12-01: box QRs, each covering box_size pieces (beside any loose numbers)
+    box_numbers: list[str] = Field(default=[], max_length=1000)
+    box_size: int | None = Field(default=None, ge=2, le=1_000_000)
 
 
 def _actor(p: Principal, request: Request) -> Actor:
@@ -55,7 +58,8 @@ async def release(receipt_line_id: uuid.UUID, body: ReleaseIn, request: Request,
             raise HTTPException(status_code=422, detail="give either numbers, or start with count")
         numbers = await labels.next_free(db, start=body.start, count=body.count)
     return await held.release(db, _actor(p, request), receipt_line_id, numbers=numbers,
-                              scope=scoped_branches(p, None))
+                              scope=scoped_branches(p, None), box_numbers=body.box_numbers,
+                              box_size=body.box_size)
 
 
 @router.post("/stock/held/releases/{release_id}/retry", status_code=204)

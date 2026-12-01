@@ -49,6 +49,13 @@ class LinkIn(BaseModel):
     # or "the next N unused labels of a run, from this one"
     start: str | None = None
     count: int | None = Field(default=None, gt=0, le=labels.MAX_LINK)
+    box_numbers: list[str] = Field(default=[], max_length=labels.MAX_LINK)
+    box_size: int | None = Field(default=None, ge=2, le=1_000_000)
+
+
+class BoxCountIn(BaseModel):
+    counted: int = Field(ge=0, le=1_000_000)
+    notes: str | None = Field(default=None, max_length=500)
 
 
 class LinkOut(BaseModel):
@@ -77,6 +84,10 @@ class LabelOut(BaseModel):
     linked_at: datetime | None
     used_at: datetime | None
     used_ref: str | None
+    units: int = 1  # pieces this QR covers (a box QR covers its box, owner 2026-12-01)
+    units_out: int = 0
+    is_box: bool = False
+    left: int = 0
     batch: LabelBatch | None
 
 
@@ -147,5 +158,19 @@ async def link_labels(batch_id: uuid.UUID, body: LinkIn, request: Request,
             raise HTTPException(status_code=422,
                                 detail="give either numbers, or start with count")
         numbers = await labels.next_free(db, start=body.start, count=body.count)
-    res = await labels.link(db, _actor(p, request), batch=batch, numbers=numbers)
+    if body.box_numbers:
+        if body.box_size is None:
+            raise HTTPException(status_code=422, detail="give box_size with box_numbers")
+        numbers += list(body.box_numbers)
+    res = await labels.link(db, _actor(p, request), batch=batch, numbers=numbers,
+                            units={n: body.box_size for n in body.box_numbers})
     return LinkOut(batch_id=res.batch_id, linked=res.linked, labels_on_batch=res.labels_on_batch)
+
+
+@router.post("/labels/{number}/count")
+async def count_box(number: str, body: BoxCountIn, request: Request,
+                    p: Principal = Depends(require("stock.adjust")),
+                    db: AsyncSession = Depends(get_db)):
+    """Count one box by its QR (owner 2026-12-01): a difference goes for approval."""
+    return await labels.count_box(db, _actor(p, request), number, counted=body.counted,
+                                  scope=scoped_branches(p, None), notes=body.notes)

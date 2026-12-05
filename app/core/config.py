@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     # Add received goods to the shop's stock (POST /internal/supply/receipts; Online must
     # have SUPPLY_STOCK_IN_ENABLED). Receipts saved while this is off are never sent.
     online_stock_in: bool = False
+    # Send every stock batch (expiry, on hand, base price) to Online's Super Admin branch
+    # report this often, in minutes; 0 = never (owner 2026-12-05). Reads only.
+    online_batch_report_minutes: int = Field(default=15, ge=0, le=1440)
     # Fulfilment partner (plan P3): send the partner's stock counts, its customer prices and
     # whether a branch's partner is working to Online (Online must have
     # SUPPLY_PARTNER_ENABLED). Off = the partner still gets its orders; Online's figures for

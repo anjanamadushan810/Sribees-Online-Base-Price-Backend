@@ -54,6 +54,7 @@ async def worker(once: bool) -> None:
 
     from app.core.config import get_settings
     from app.services import (
+        batch_report,
         damaged,
         finance_link,
         held,
@@ -112,6 +113,13 @@ async def worker(once: bool) -> None:
                             log.info("reorder: %s", done)
                     except Exception:  # noqa: BLE001 -- logged, tried again next round
                         log.exception("reorder round failed")
+                if batch_report.enabled():
+                    try:  # batches for Online's Super Admin report (owner 2026-12-05)
+                        done = await batch_report.run_once(sessionmaker, client)
+                        if done is not None:
+                            log.info("batch report: %s", done)
+                    except Exception:  # noqa: BLE001 -- logged, tried again next round
+                        log.exception("batch report round failed")
                 if online_stock.enabled():
                     try:
                         counts = await online_stock.run_once(sessionmaker, client)
@@ -156,6 +164,32 @@ async def worker(once: bool) -> None:
                                         settings.push_poll_seconds))
 
 
+async def batch_report_now(dry_run: bool) -> None:
+    """Send (or with --dry-run only count) every branch's batches for Online's report."""
+    import json
+
+    import httpx
+    from sqlalchemy import select
+
+    from app.models import Branch
+    from app.services import batch_report
+
+    sessionmaker = get_sessionmaker()
+    if dry_run:
+        async with sessionmaker() as db:
+            for b in await db.scalars(select(Branch).where(Branch.online_branch_id.is_not(None))):
+                rows, unmatched = await batch_report.rows(db, b)
+                print(json.dumps({"branch": b.name, "batches": len(rows),
+                                  "with_expiry": sum(1 for r in rows if r["expires_on"]),
+                                  "products_with_expiry": len({r["product_id"] for r in rows
+                                                               if r["expires_on"]}),
+                                  "with_base_price": sum(1 for r in rows if r["base_price"]),
+                                  "not_in_supply_catalogue": unmatched}))
+        return
+    async with httpx.AsyncClient() as client:
+        print(json.dumps(await batch_report.run_once(sessionmaker, client, force=True)))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -166,7 +200,12 @@ def main() -> None:
     for name in ("worker", "finance-feed"):  # finance-feed: the first name, kept
         w = sub.add_parser(name)
         w.add_argument("--once", action="store_true")
+    report = sub.add_parser("batch-report", help="send every batch to Online's branch report now")
+    report.add_argument("--dry-run", action="store_true", help="count only, send nothing")
     args = parser.parse_args()
+    if args.command == "batch-report":
+        asyncio.run(batch_report_now(args.dry_run))
+        return
     if args.command == "create-owner":
         asyncio.run(create_owner(args.email, args.name, args.password_stdin))
     elif args.command in ("worker", "finance-feed"):
